@@ -70,13 +70,20 @@ fi
 
 # 2. Auto-discover primary app scheme if omitted
 if [[ -z "$SCHEME" ]]; then
-  SCHEME="$(xcodebuild "${CONTAINER_ARGS[@]}" -list -json 2>/dev/null | python3 -c '
-import json, sys
+  CONTAINER_STEM="$(basename "${WORKSPACE:-$PROJECT}" | sed -E 's/\.(xcworkspace|xcodeproj)$//')"
+  SCHEME="$(CONTAINER_STEM="$CONTAINER_STEM" xcodebuild "${CONTAINER_ARGS[@]}" -list -json 2>/dev/null | python3 -c '
+import json, os, sys
 data = json.load(sys.stdin)
+stem = os.environ.get("CONTAINER_STEM", "").lower()
 info = data.get("workspace") or data.get("project") or {}
 schemes = info.get("schemes") or []
+targets = set((data.get("project") or {}).get("targets") or [])
 non_test = [s for s in schemes if not any(x in s.lower() for x in ("test", "uitest", "snapshot", "benchmark"))]
-print((non_test or schemes or [""])[0])
+exact = [s for s in non_test if s.lower() == stem]
+in_targets = [s for s in non_test if s in targets]
+prefix = [s for s in non_test if stem and stem in s.lower()]
+picked = (exact or in_targets or prefix or non_test or schemes or [""])[0]
+print(picked)
 ')"
   if [[ -z "$SCHEME" ]]; then
     echo "❌ Could not auto-detect an Xcode scheme. Pass --scheme <SchemeName>." >&2
@@ -151,7 +158,12 @@ launch_simulator() {
   fi
 
   xcrun simctl boot "$SIM_ID" 2>/dev/null || true
-  open -a Simulator --args -CurrentDeviceUDID "$SIM_ID"
+  SIM_APP="$(xcode-select -p)/Applications/Simulator.app"
+  if [[ -d "$SIM_APP" ]]; then
+    open -a "$SIM_APP" --args -CurrentDeviceUDID "$SIM_ID" || true
+  else
+    open -a Simulator --args -CurrentDeviceUDID "$SIM_ID" || true
+  fi
 
   local settings target_build_dir full_product_name bundle_id
   settings="$(xcodebuild "${CONTAINER_ARGS[@]}" -scheme "$SCHEME" -configuration "$CONFIGURATION" -destination "id=$SIM_ID" TARGETED_DEVICE_FAMILY="1,2" -showBuildSettings 2>/dev/null)"
