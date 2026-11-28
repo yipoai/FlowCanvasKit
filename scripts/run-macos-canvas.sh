@@ -137,7 +137,7 @@ try_launch_macos() {
   ln -s "Wrapper/$full_product_name" "$stage_wrapper/WrappedBundle"
 
   echo "==> Launching native macOS Flow Canvas window ($WRAPPER_NAME)..."
-  open -n "$stage_wrapper" --args "$LAUNCH_FLAG" "${EXTRA_ARGS[@]}"
+  open -n "$stage_wrapper" --args "$LAUNCH_FLAG" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
   echo "==> Ready! Shortcuts: ⌘0 Fit All · ⌘1~⌘9 Lanes · ⌘+ / ⌘- Zoom"
   return 0
 }
@@ -182,7 +182,7 @@ launch_simulator() {
 
   xcrun simctl install "$SIM_ID" "$target_build_dir/$full_product_name"
   xcrun simctl terminate "$SIM_ID" "$bundle_id" 2>/dev/null || true
-  xcrun simctl launch "$SIM_ID" "$bundle_id" "$LAUNCH_FLAG" "${EXTRA_ARGS[@]}"
+  xcrun simctl launch "$SIM_ID" "$bundle_id" "$LAUNCH_FLAG" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 }
 
 case "$HOST_MODE" in
