@@ -1,19 +1,25 @@
 #!/usr/bin/env bash
-# Generic native macOS desktop launcher for any Apple Silicon iOS project using FlowCanvasKit.
-# Builds the iOS app for "My Mac (Designed for iPad)", wraps it in an Apple-Silicon WrappedBundle,
-# and opens it directly as a native macOS resizable desktop window (no iPad Simulator needed).
+# Zero-config native macOS desktop & iPad Simulator launcher for ANY iOS project using FlowCanvasKit.
+# Usage inside any iOS repo root:
+#   ./run-macos-canvas.sh                          # Auto-detects .xcworkspace/.xcodeproj & scheme, launches native macOS window (falls back to iPad Sim if unsigned/unsupported)
+#   ./run-macos-canvas.sh --scheme MyApp --host mac
 set -euo pipefail
 
+WORK_DIR="$(pwd)"
 PROJECT=""
 WORKSPACE=""
 SCHEME=""
 WRAPPER_NAME=""
 LAUNCH_FLAG="--flow-canvas"
 CONFIGURATION="Debug"
+HOST_MODE="auto" # auto | mac | sim
+SIM_ID=""
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --dir)
+      WORK_DIR="$2"; shift 2 ;;
     --project)
       PROJECT="$2"; shift 2 ;;
     --workspace)
@@ -26,6 +32,10 @@ while [[ $# -gt 0 ]]; do
       LAUNCH_FLAG="$2"; shift 2 ;;
     --configuration)
       CONFIGURATION="$2"; shift 2 ;;
+    --host)
+      HOST_MODE="$2"; shift 2 ;;
+    --sim-id)
+      SIM_ID="$2"; shift 2 ;;
     --)
       shift; EXTRA_ARGS+=("$@"); break ;;
     *)
@@ -33,9 +43,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$SCHEME" ]]; then
-  echo "Usage: run-macos-canvas.sh (--project App.xcodeproj | --workspace App.xcworkspace) --scheme <Scheme> [--wrapper-name MyAppCanvas.app] [--launch-flag --flow-canvas] [-- extra-args]" >&2
-  exit 1
+cd "$WORK_DIR"
+
+# 1. Auto-discover .xcworkspace or .xcodeproj if omitted
+if [[ -z "$WORKSPACE" && -z "$PROJECT" ]]; then
+  FOUND_WS="$(find . -maxdepth 2 -name "*.xcworkspace" ! -path "*.xcodeproj/*" | head -n 1 || true)"
+  if [[ -n "$FOUND_WS" ]]; then
+    WORKSPACE="${FOUND_WS#./}"
+  else
+    FOUND_PROJ="$(find . -maxdepth 2 -name "*.xcodeproj" | head -n 1 || true)"
+    if [[ -n "$FOUND_PROJ" ]]; then
+      PROJECT="${FOUND_PROJ#./}"
+    fi
+  fi
 fi
 
 CONTAINER_ARGS=()
@@ -44,43 +64,130 @@ if [[ -n "$WORKSPACE" ]]; then
 elif [[ -n "$PROJECT" ]]; then
   CONTAINER_ARGS=(-project "$PROJECT")
 else
-  echo "❌ Either --project or --workspace is required." >&2
+  echo "❌ No .xcworkspace or .xcodeproj found in $WORK_DIR. Pass --project or --workspace explicitly." >&2
   exit 1
+fi
+
+# 2. Auto-discover primary app scheme if omitted
+if [[ -z "$SCHEME" ]]; then
+  SCHEME="$(xcodebuild "${CONTAINER_ARGS[@]}" -list -json 2>/dev/null | python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+info = data.get("workspace") or data.get("project") or {}
+schemes = info.get("schemes") or []
+non_test = [s for s in schemes if not any(x in s.lower() for x in ("test", "uitest", "snapshot", "benchmark"))]
+print((non_test or schemes or [""])[0])
+')"
+  if [[ -z "$SCHEME" ]]; then
+    echo "❌ Could not auto-detect an Xcode scheme. Pass --scheme <SchemeName>." >&2
+    exit 1
+  fi
 fi
 
 WRAPPER_NAME="${WRAPPER_NAME:-${SCHEME}Canvas.app}"
+echo "==> Target: ${WORKSPACE:-$PROJECT} · Scheme: $SCHEME · Host: $HOST_MODE"
 
-echo "==> Resolving build settings for scheme '$SCHEME' (Designed for iPad)..."
-BUILD_SETTINGS="$(xcodebuild "${CONTAINER_ARGS[@]}" -scheme "$SCHEME" -configuration "$CONFIGURATION" -destination "platform=macOS,variant=Designed for iPad" TARGETED_DEVICE_FAMILY="1,2" -showBuildSettings 2>/dev/null)"
-TARGET_BUILD_DIR="$(echo "$BUILD_SETTINGS" | awk -F ' = ' '/ TARGET_BUILD_DIR = / {print $2; exit}')"
-FULL_PRODUCT_NAME="$(echo "$BUILD_SETTINGS" | awk -F ' = ' '/ FULL_PRODUCT_NAME = / {print $2; exit}')"
-EXECUTABLE_NAME="$(echo "$BUILD_SETTINGS" | awk -F ' = ' '/ EXECUTABLE_NAME = / {print $2; exit}')"
+try_launch_macos() {
+  echo "==> Building native macOS desktop target (My Mac · Designed for iPad)..."
+  local settings
+  settings="$(xcodebuild "${CONTAINER_ARGS[@]}" -scheme "$SCHEME" -configuration "$CONFIGURATION" \
+    -destination "platform=macOS,variant=Designed for iPad" \
+    TARGETED_DEVICE_FAMILY="1,2" \
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD=YES \
+    SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD=NO \
+    -showBuildSettings 2>/dev/null)" || return 1
 
-echo "==> Building native macOS desktop target ($FULL_PRODUCT_NAME)..."
-BUILD_LOG="$(mktemp -t flow-canvas-build.XXXXXX)"
-trap 'rm -f "$BUILD_LOG"' EXIT
-if ! xcodebuild "${CONTAINER_ARGS[@]}" \
-  -scheme "$SCHEME" \
-  -configuration "$CONFIGURATION" \
-  -destination "platform=macOS,variant=Designed for iPad" \
-  TARGETED_DEVICE_FAMILY="1,2" \
-  build >"$BUILD_LOG" 2>&1; then
-  grep -E "error:|BUILD FAILED" "$BUILD_LOG" | tail -n 30 >&2 || cat "$BUILD_LOG" >&2
-  exit 1
-fi
+  local target_build_dir full_product_name executable_name
+  target_build_dir="$(echo "$settings" | awk -F ' = ' '/ TARGET_BUILD_DIR = / {print $2; exit}')"
+  full_product_name="$(echo "$settings" | awk -F ' = ' '/ FULL_PRODUCT_NAME = / {print $2; exit}')"
+  executable_name="$(echo "$settings" | awk -F ' = ' '/ EXECUTABLE_NAME = / {print $2; exit}')"
 
-BUILT_APP="$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME"
-if [[ ! -f "$BUILT_APP/$EXECUTABLE_NAME" ]]; then
-  echo "❌ Built executable not found at $BUILT_APP/$EXECUTABLE_NAME" >&2
-  exit 1
-fi
+  local build_log
+  build_log="$(mktemp -t flow-canvas-mac.XXXXXX)"
+  if ! xcodebuild "${CONTAINER_ARGS[@]}" \
+    -scheme "$SCHEME" \
+    -configuration "$CONFIGURATION" \
+    -destination "platform=macOS,variant=Designed for iPad" \
+    TARGETED_DEVICE_FAMILY="1,2" \
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD=YES \
+    SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD=NO \
+    build >"$build_log" 2>&1; then
+    grep -E "error:|BUILD FAILED" "$build_log" | tail -n 25 >&2 || true
+    rm -f "$build_log"
+    return 1
+  fi
+  rm -f "$build_log"
 
-STAGE_WRAPPER="$(dirname "$TARGET_BUILD_DIR")/$WRAPPER_NAME"
-pkill -f "Wrapper/$FULL_PRODUCT_NAME/$EXECUTABLE_NAME" 2>/dev/null || true
-rm -rf "$STAGE_WRAPPER"
-mkdir -p "$STAGE_WRAPPER/Wrapper"
-cp -R "$BUILT_APP" "$STAGE_WRAPPER/Wrapper/$FULL_PRODUCT_NAME"
-ln -s "Wrapper/$FULL_PRODUCT_NAME" "$STAGE_WRAPPER/WrappedBundle"
+  local built_app="$target_build_dir/$full_product_name"
+  [[ -f "$built_app/$executable_name" ]] || return 1
 
-echo "==> Launching native macOS Flow Canvas window ($WRAPPER_NAME)..."
-open -n "$STAGE_WRAPPER" --args "$LAUNCH_FLAG" "${EXTRA_ARGS[@]}"
+  local stage_wrapper
+  stage_wrapper="$(dirname "$target_build_dir")/$WRAPPER_NAME"
+  pkill -f "Wrapper/$full_product_name/$executable_name" 2>/dev/null || true
+  rm -rf "$stage_wrapper"
+  mkdir -p "$stage_wrapper/Wrapper"
+  cp -R "$built_app" "$stage_wrapper/Wrapper/$full_product_name"
+  ln -s "Wrapper/$full_product_name" "$stage_wrapper/WrappedBundle"
+
+  echo "==> Launching native macOS Flow Canvas window ($WRAPPER_NAME)..."
+  open -n "$stage_wrapper" --args "$LAUNCH_FLAG" "${EXTRA_ARGS[@]}"
+  echo "==> Ready! Shortcuts: ⌘0 Fit All · ⌘1~⌘9 Lanes · ⌘+ / ⌘- Zoom"
+  return 0
+}
+
+launch_simulator() {
+  if [[ -z "$SIM_ID" ]]; then
+    SIM_ID="$(xcrun simctl list devices available | awk -F '[()]' '/iPad Pro.*Booted/ {print $2; exit}')"
+  fi
+  if [[ -z "$SIM_ID" ]]; then
+    SIM_ID="$(xcrun simctl list devices available | awk -F '[()]' '/iPad Pro/ {print $2; exit}')"
+  fi
+  if [[ -z "$SIM_ID" ]]; then
+    SIM_ID="$(xcrun simctl list devices available | awk -F '[()]' '/Booted/ {print $2; exit}')"
+  fi
+  if [[ -z "$SIM_ID" ]]; then
+    echo "❌ No available iOS/iPadOS Simulator found." >&2
+    exit 1
+  fi
+
+  xcrun simctl boot "$SIM_ID" 2>/dev/null || true
+  open -a Simulator --args -CurrentDeviceUDID "$SIM_ID"
+
+  local settings target_build_dir full_product_name bundle_id
+  settings="$(xcodebuild "${CONTAINER_ARGS[@]}" -scheme "$SCHEME" -configuration "$CONFIGURATION" -destination "id=$SIM_ID" TARGETED_DEVICE_FAMILY="1,2" -showBuildSettings 2>/dev/null)"
+  target_build_dir="$(echo "$settings" | awk -F ' = ' '/ TARGET_BUILD_DIR = / {print $2; exit}')"
+  full_product_name="$(echo "$settings" | awk -F ' = ' '/ FULL_PRODUCT_NAME = / {print $2; exit}')"
+  bundle_id="$(echo "$settings" | awk -F ' = ' '/ PRODUCT_BUNDLE_IDENTIFIER = / {print $2; exit}')"
+
+  echo "==> Building Simulator target ($SIM_ID)..."
+  xcodebuild "${CONTAINER_ARGS[@]}" \
+    -scheme "$SCHEME" \
+    -configuration "$CONFIGURATION" \
+    -destination "id=$SIM_ID" \
+    TARGETED_DEVICE_FAMILY="1,2" \
+    CODE_SIGNING_ALLOWED=NO \
+    build | tail -n 10
+
+  xcrun simctl install "$SIM_ID" "$target_build_dir/$full_product_name"
+  xcrun simctl terminate "$SIM_ID" "$bundle_id" 2>/dev/null || true
+  xcrun simctl launch "$SIM_ID" "$bundle_id" "$LAUNCH_FLAG" "${EXTRA_ARGS[@]}"
+}
+
+case "$HOST_MODE" in
+  mac)
+    try_launch_macos
+    ;;
+  sim)
+    launch_simulator
+    ;;
+  auto)
+    if ! try_launch_macos; then
+      echo "⚠️  Native macOS Designed-for-iPad build failed (e.g. missing team signing or iOS-only binary SDK); falling back to Simulator..."
+      launch_simulator
+    fi
+    ;;
+  *)
+    echo "❌ Unknown --host '$HOST_MODE' (expected auto, mac, or sim)." >&2
+    exit 1
+    ;;
+esac

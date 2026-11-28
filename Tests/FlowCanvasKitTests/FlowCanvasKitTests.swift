@@ -2,7 +2,7 @@ import CoreGraphics
 import Testing
 @testable import FlowCanvasKit
 
-@Suite("FlowCanvasKit Core Tests")
+@Suite("FlowCanvasKit Core & AutoLayout Tests")
 struct FlowCanvasKitTests {
     @Test("Node frames and graph bounding rect calculate expected geometry")
     func graphGeometry() {
@@ -44,6 +44,73 @@ struct FlowCanvasKitTests {
         let laneBounds = graph.boundingRect(forLaneID: "auth")
         #expect(laneBounds.contains(nodeA.cardFrame))
         #expect(laneBounds.contains(nodeB.cardFrame))
+    }
+
+    @Test("AutoLayout places branching DAGs, 4-way directional hubs, and auto-badges without overlap")
+    func autoLayoutBranchingAndSpatialHub() {
+        let authLane = FlowLaneLayoutInput(
+            id: "auth",
+            title: "Auth",
+            screens: [
+                FlowScreenLayoutInput(
+                    id: "welcome",
+                    title: "Welcome",
+                    outgoingEdges: [FlowEdgeDraft(toScreenID: "email", trigger: "Next")]
+                ),
+                FlowScreenLayoutInput(
+                    id: "email",
+                    title: "Email",
+                    outgoingEdges: [
+                        FlowEdgeDraft(toScreenID: "login", trigger: "Existing"),
+                        FlowEdgeDraft(toScreenID: "signup", trigger: "New"),
+                    ]
+                ),
+                FlowScreenLayoutInput(id: "login", title: "Login"),
+                FlowScreenLayoutInput(id: "signup", title: "Signup"),
+            ]
+        )
+
+        let spatialLane = FlowLaneLayoutInput(
+            id: "main",
+            title: "Main Space",
+            screens: [
+                FlowScreenLayoutInput(id: "upstairs", title: "Upstairs"),
+                FlowScreenLayoutInput(id: "history", title: "History"),
+                FlowScreenLayoutInput(
+                    id: "home",
+                    title: "Home",
+                    outgoingEdges: [
+                        FlowEdgeDraft(toScreenID: "upstairs", fromSide: .top, toSide: .bottom, trigger: "Pull Down"),
+                        FlowEdgeDraft(toScreenID: "history", fromSide: .leading, toSide: .trailing, trigger: "Swipe Right"),
+                        FlowEdgeDraft(toScreenID: "drawer", fromSide: .trailing, toSide: .leading, trigger: "Swipe Left"),
+                    ]
+                ),
+                FlowScreenLayoutInput(id: "drawer", title: "Drawer"),
+            ]
+        )
+
+        let graph = FlowAutoLayout.buildGraph(title: "Auto", lanes: [authLane, spatialLane])
+        let nodesByID = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, $0) })
+
+        // Branching badges: 01-1, 01-2, 01-3A, 01-3B
+        #expect(nodesByID["welcome"]?.badge == "01-1")
+        #expect(nodesByID["email"]?.badge == "01-2")
+        #expect(nodesByID["login"]?.badge == "01-3A")
+        #expect(nodesByID["signup"]?.badge == "01-3B")
+        #expect(nodesByID["login"]!.origin.x == nodesByID["signup"]!.origin.x)
+        #expect(nodesByID["signup"]!.origin.y > nodesByID["login"]!.origin.y)
+
+        // 4-way directional hub normalized without negative coordinates or overlaps
+        #expect(nodesByID["upstairs"]!.origin.y < nodesByID["home"]!.origin.y)
+        #expect(nodesByID["history"]!.origin.x < nodesByID["home"]!.origin.x)
+        #expect(nodesByID["drawer"]!.origin.x > nodesByID["home"]!.origin.x)
+
+        // Pairwise non-overlapping across entire canvas
+        for i in 0..<graph.nodes.count {
+            for j in (i + 1)..<graph.nodes.count {
+                #expect(!graph.nodes[i].cardFrame.intersects(graph.nodes[j].cardFrame))
+            }
+        }
     }
 
     @Test("Launch options parse custom flags, lane filters, and dump requests")
