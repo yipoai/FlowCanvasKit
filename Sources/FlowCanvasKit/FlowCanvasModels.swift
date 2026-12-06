@@ -1,6 +1,24 @@
 import CoreGraphics
 import Foundation
 
+internal func flowSanitizeNonNegative(_ value: CGFloat, fallback: CGFloat) -> CGFloat {
+    value.isFinite ? max(0, value) : fallback
+}
+
+internal func flowSanitizeSize(_ size: CGSize, fallback: CGSize) -> CGSize {
+    CGSize(
+        width: flowSanitizeNonNegative(size.width, fallback: fallback.width),
+        height: flowSanitizeNonNegative(size.height, fallback: fallback.height)
+    )
+}
+
+internal func flowSanitizePoint(_ point: CGPoint, fallback: CGPoint = .zero) -> CGPoint {
+    CGPoint(
+        x: point.x.isFinite ? point.x : fallback.x,
+        y: point.y.isFinite ? point.y : fallback.y
+    )
+}
+
 public struct FlowCanvasLane: Identifiable, Hashable, Sendable {
     public let id: String
     public let indexNumber: Int
@@ -57,10 +75,10 @@ public struct FlowCanvasNode: Identifiable, Hashable, Sendable {
         self.badge = badge
         self.title = title
         self.subtitle = subtitle
-        self.origin = origin
-        self.viewportSize = viewportSize
-        self.headerHeight = headerHeight
-        self.cardPadding = cardPadding
+        self.origin = flowSanitizePoint(origin)
+        self.viewportSize = flowSanitizeSize(viewportSize, fallback: Self.defaultViewportSize)
+        self.headerHeight = flowSanitizeNonNegative(headerHeight, fallback: Self.defaultHeaderHeight)
+        self.cardPadding = flowSanitizeNonNegative(cardPadding, fallback: Self.defaultCardPadding)
     }
 
     public var cardSize: CGSize {
@@ -159,10 +177,6 @@ public struct FlowCanvasGraph: Sendable, Equatable {
         self.edges = edges
         self.presets = presets
         self.defaultInitialLaneID = defaultInitialLaneID
-    }
-
-    public func preset(for id: String) -> FlowTransitionPreset? {
-        presets.first { $0.id == id }
     }
 
     public func lane(for id: String) -> FlowCanvasLane? {

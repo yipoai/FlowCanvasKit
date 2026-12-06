@@ -354,7 +354,7 @@ public final class FlowCanvasViewController: UIViewController, UIScrollViewDeleg
     private func setupPhoneNodes() {
         let edgesByFrom = Dictionary(grouping: graph.edges, by: \.fromNodeID)
         for node in graph.nodes {
-            let primaryPresetID = edgesByFrom[node.id]?.first?.presetID
+            let primaryPresetID = edgesByFrom[node.id]?.first(where: { !$0.presetID.isEmpty })?.presetID
             let playPrimaryEdge: (@MainActor () -> Void)? = if let primaryPresetID {
                 { [weak self] in self?.onSelectEdgePreset(primaryPresetID) }
             } else {
@@ -386,8 +386,8 @@ public final class FlowCanvasViewController: UIViewController, UIScrollViewDeleg
     }
 
     private func setupEdgeButtons() {
-        let nodesByID = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, $0) })
-        let presetsByID = Dictionary(uniqueKeysWithValues: graph.presets.map { ($0.id, $0) })
+        let nodesByID = Dictionary(graph.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let presetsByID = Dictionary(graph.presets.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for edge in graph.edges {
             guard let from = nodesByID[edge.fromNodeID], let to = nodesByID[edge.toNodeID] else { continue }
             let start = anchorPoint(for: from, side: edge.fromSide)
@@ -413,7 +413,7 @@ public final class FlowCanvasViewController: UIViewController, UIScrollViewDeleg
             }
             button.configuration = config
             button.addAction(UIAction { [weak self] _ in
-                guard let self else { return }
+                guard let self, !edge.presetID.isEmpty else { return }
                 self.hooks.triggerFeedback(.tap)
                 self.onSelectEdgePreset(edge.presetID)
             }, for: .touchUpInside)
@@ -440,8 +440,17 @@ public final class FlowCanvasViewController: UIViewController, UIScrollViewDeleg
         }
     }
 
+    private func controlPoint(from anchor: CGPoint, side: FlowAnchorSide, dx: CGFloat, dy: CGFloat) -> CGPoint {
+        switch side {
+        case .trailing: return CGPoint(x: anchor.x + dx, y: anchor.y)
+        case .leading: return CGPoint(x: anchor.x - dx, y: anchor.y)
+        case .top: return CGPoint(x: anchor.x, y: anchor.y - dy)
+        case .bottom: return CGPoint(x: anchor.x, y: anchor.y + dy)
+        }
+    }
+
     private func rebuildWirePaths() {
-        let nodesByID = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, $0) })
+        let nodesByID = Dictionary(graph.nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let wirePath = UIBezierPath()
         let arrowPath = UIBezierPath()
 
@@ -450,26 +459,10 @@ public final class FlowCanvasViewController: UIViewController, UIScrollViewDeleg
             let start = anchorPoint(for: from, side: edge.fromSide)
             let end = anchorPoint(for: to, side: edge.toSide)
 
-            let cp1: CGPoint
-            let cp2: CGPoint
-            switch (edge.fromSide, edge.toSide) {
-            case (.trailing, .leading):
-                let dx = max(60, abs(end.x - start.x) * 0.45)
-                cp1 = CGPoint(x: start.x + dx, y: start.y)
-                cp2 = CGPoint(x: end.x - dx, y: end.y)
-            case (.leading, .trailing):
-                let dx = max(60, abs(end.x - start.x) * 0.45)
-                cp1 = CGPoint(x: start.x - dx, y: start.y)
-                cp2 = CGPoint(x: end.x + dx, y: end.y)
-            case (.top, .bottom):
-                let dy = max(60, abs(end.y - start.y) * 0.45)
-                cp1 = CGPoint(x: start.x, y: start.y - dy)
-                cp2 = CGPoint(x: end.x, y: end.y + dy)
-            default:
-                let dy = max(60, abs(end.y - start.y) * 0.45)
-                cp1 = CGPoint(x: start.x, y: start.y + dy)
-                cp2 = CGPoint(x: end.x, y: end.y - dy)
-            }
+            let dx = max(60, abs(end.x - start.x) * 0.45)
+            let dy = max(60, abs(end.y - start.y) * 0.45)
+            let cp1 = controlPoint(from: start, side: edge.fromSide, dx: dx, dy: dy)
+            let cp2 = controlPoint(from: end, side: edge.toSide, dx: dx, dy: dy)
 
             wirePath.move(to: start)
             wirePath.addCurve(to: end, controlPoint1: cp1, controlPoint2: cp2)

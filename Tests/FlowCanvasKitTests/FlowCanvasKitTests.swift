@@ -143,4 +143,150 @@ struct FlowCanvasKitTests {
         #expect(quarter.scaledMilliseconds(800) == 3200)
         #expect(tenth.scaledMilliseconds(800) == 8000)
     }
+
+    @Test("Property: randomized topologies, mixed viewports, duplicates, cycles, and explicit grids obey non-overlap, finiteness, and determinism")
+    func autoLayoutPropertyInvariants() {
+        struct SeededRNG {
+            var state: UInt64
+            mutating func next() -> UInt64 {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return state
+            }
+            mutating func int(_ upper: Int) -> Int { Int(next() % UInt64(max(1, upper))) }
+            mutating func bool(_ percent: Int = 50) -> Bool { int(100) < percent }
+        }
+
+        let sides: [FlowAnchorSide] = [.top, .bottom, .leading, .trailing]
+        var rng = SeededRNG(state: 0x5EED_CAFE_1234)
+
+        for trial in 0..<80 {
+            let laneCount = rng.int(4)
+            var lanes: [FlowLaneLayoutInput] = []
+            for l in 0..<laneCount {
+                let screenCount = rng.int(18)
+                var ids = (0..<screenCount).map { "l\(l)-s\($0)" }
+                if screenCount > 2 && rng.bool(25) {
+                    // Inject intra-lane duplicate ID
+                    ids[screenCount - 1] = ids[0]
+                }
+                var screens: [FlowScreenLayoutInput] = []
+                for (sIdx, id) in ids.enumerated() {
+                    let viewport: CGSize = switch rng.int(5) {
+                    case 0: CGSize(width: 768, height: 1024)
+                    case 1: CGSize(width: 1200, height: 600)
+                    case 2: CGSize(width: -100, height: CGFloat.nan)
+                    case 3: CGSize(width: CGFloat.infinity, height: 500)
+                    default: FlowCanvasNode.defaultViewportSize
+                    }
+                    let explicitGrid: FlowGridPosition? = rng.bool(15)
+                        ? FlowGridPosition(column: rng.int(4), row: rng.int(3))
+                        : nil
+                    let edgeCount = screenCount == 0 ? 0 : rng.int(4)
+                    var edges: [FlowEdgeDraft] = []
+                    for _ in 0..<edgeCount {
+                        let target = ids[rng.int(ids.count)]
+                        edges.append(FlowEdgeDraft(
+                            toScreenID: target,
+                            fromSide: sides[rng.int(sides.count)],
+                            toSide: sides[rng.int(sides.count)],
+                            trigger: "t"
+                        ))
+                    }
+                    screens.append(FlowScreenLayoutInput(
+                        id: id,
+                        title: "Screen \(sIdx)",
+                        viewportSize: viewport,
+                        explicitGrid: explicitGrid,
+                        outgoingEdges: edges
+                    ))
+                }
+                lanes.append(FlowLaneLayoutInput(id: "lane-\(l)", title: "Lane \(l)", screens: screens))
+            }
+
+            let metrics = FlowLayoutMetrics(
+                horizontalPadding: rng.bool(15) ? -20 : 140,
+                topPadding: rng.bool(15) ? .nan : 70,
+                laneHeaderHeight: 130,
+                columnSpacing: rng.bool(15) ? -50 : 200,
+                rowSpacing: rng.bool(15) ? -10 : 110,
+                interLaneSpacing: 200,
+                maxAutoColumnsPerRow: rng.int(6)
+            )
+
+            let g1 = FlowAutoLayout.buildGraph(title: "P\(trial)", lanes: lanes, metrics: metrics)
+            let g2 = FlowAutoLayout.buildGraph(title: "P\(trial)", lanes: lanes, metrics: metrics)
+
+            // Determinism
+            #expect(g1 == g2)
+            // Finite non-negative canvas & nodes
+            #expect(g1.canvasSize.width.isFinite && g1.canvasSize.width >= 0)
+            #expect(g1.canvasSize.height.isFinite && g1.canvasSize.height >= 0)
+            // Unique node IDs & edge IDs & auto badges within each lane
+            #expect(Set(g1.nodes.map(\.id)).count == g1.nodes.count)
+            #expect(Set(g1.edges.map(\.id)).count == g1.edges.count)
+            let laneBadges = Dictionary(grouping: g1.nodes, by: \.laneID)
+            for (_, group) in laneBadges {
+                #expect(Set(group.map(\.badge)).count == group.count)
+            }
+            for node in g1.nodes {
+                let f = node.cardFrame
+                #expect(f.origin.x.isFinite && f.origin.y.isFinite && f.size.width.isFinite && f.size.height.isFinite)
+                #expect(f.size.width >= 0 && f.size.height >= 0)
+                #expect(f.origin.x >= 0 && f.origin.y >= 0)
+            }
+            // Pairwise strict interior non-overlap across entire canvas
+            for i in 0..<g1.nodes.count {
+                for j in (i + 1)..<g1.nodes.count {
+                    #expect(!g1.nodes[i].cardFrame.intersects(g1.nodes[j].cardFrame))
+                }
+            }
+        }
+    }
+
+    @Test("Counterexample regressions: oversized viewports, duplicate IDs, explicit-grid anchors, empty lanes, and >26 row badges")
+    func counterexampleRegressions() {
+        // Explicit-grid root places trailing child to its right (not below)
+        let anchored = FlowLaneLayoutInput(
+            id: "anchor",
+            title: "Anchor",
+            screens: [
+                FlowScreenLayoutInput(
+                    id: "root",
+                    title: "Root",
+                    viewportSize: CGSize(width: 700, height: 1000),
+                    explicitGrid: FlowGridPosition(column: 0, row: 0),
+                    outgoingEdges: [FlowEdgeDraft(toScreenID: "child", trigger: "Go")]
+                ),
+                FlowScreenLayoutInput(id: "child", title: "Child"),
+                FlowScreenLayoutInput(id: "dup-grid", title: "DupGrid", explicitGrid: FlowGridPosition(column: 0, row: 0)),
+                FlowScreenLayoutInput(id: "up-hub", title: "Hub", outgoingEdges: [
+                    FlowEdgeDraft(toScreenID: "above", fromSide: .top, toSide: .bottom, trigger: "Up"),
+                    FlowEdgeDraft(toScreenID: "left", fromSide: .leading, toSide: .trailing, trigger: "Left"),
+                ]),
+                FlowScreenLayoutInput(id: "above", title: "Above"),
+                FlowScreenLayoutInput(id: "left", title: "Left"),
+            ]
+        )
+        let empty = FlowLaneLayoutInput(id: "empty", title: "Empty", screens: [])
+        let starEdges = (0..<30).map { FlowEdgeDraft(toScreenID: "c\($0)", trigger: "go") }
+        let tallCol = FlowLaneLayoutInput(
+            id: "tall",
+            title: "Tall",
+            screens: [FlowScreenLayoutInput(id: "r", title: "R", outgoingEdges: starEdges)]
+                + (0..<30).map { FlowScreenLayoutInput(id: "c\($0)", title: "C\($0)") }
+        )
+
+        let g = FlowAutoLayout.buildGraph(title: "Reg", lanes: [anchored, empty, tallCol])
+        let byID = Dictionary(uniqueKeysWithValues: g.nodes.map { ($0.id, $0) })
+
+        #expect(byID["child"]!.origin.x > byID["root"]!.cardFrame.maxX)
+        #expect(byID["child"]!.origin.y == byID["root"]!.origin.y)
+        #expect(!byID["dup-grid"]!.cardFrame.intersects(byID["root"]!.cardFrame))
+        #expect(byID["c26"]!.badge == "03-2AA")
+        #expect(byID["c27"]!.badge == "03-2AB")
+        // Empty lane should not reserve a phantom 938pt card height
+        let emptyLane = g.lane(for: "empty")!
+        let tallLane = g.lane(for: "tall")!
+        #expect(tallLane.headerOrigin.y - emptyLane.headerOrigin.y == FlowLayoutMetrics.standard.laneHeaderHeight + FlowLayoutMetrics.standard.interLaneSpacing)
+    }
 }

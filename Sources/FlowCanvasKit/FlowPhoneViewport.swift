@@ -480,7 +480,6 @@ public final class FlowPhoneCardController: UIViewController {
         bezelView.layer.shadowRadius = isInteractive ? 26 : 16
         bezelView.layer.shadowOffset = CGSize(width: 0, height: 10)
         bezelView.layer.shadowPath = UIBezierPath(roundedRect: bezelView.bounds, cornerRadius: 56).cgPath
-        chromeOverlay.setNeedsDisplay()
     }
 }
 #endif

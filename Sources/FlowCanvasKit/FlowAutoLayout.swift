@@ -29,12 +29,12 @@ public struct FlowLayoutMetrics: Sendable, Equatable {
         interLaneSpacing: CGFloat = 200,
         maxAutoColumnsPerRow: Int = 8
     ) {
-        self.horizontalPadding = horizontalPadding
-        self.topPadding = topPadding
-        self.laneHeaderHeight = laneHeaderHeight
-        self.columnSpacing = columnSpacing
-        self.rowSpacing = rowSpacing
-        self.interLaneSpacing = interLaneSpacing
+        self.horizontalPadding = flowSanitizeNonNegative(horizontalPadding, fallback: 140)
+        self.topPadding = flowSanitizeNonNegative(topPadding, fallback: 70)
+        self.laneHeaderHeight = flowSanitizeNonNegative(laneHeaderHeight, fallback: 130)
+        self.columnSpacing = flowSanitizeNonNegative(columnSpacing, fallback: 200)
+        self.rowSpacing = flowSanitizeNonNegative(rowSpacing, fallback: 110)
+        self.interLaneSpacing = flowSanitizeNonNegative(interLaneSpacing, fallback: 200)
         self.maxAutoColumnsPerRow = max(1, maxAutoColumnsPerRow)
     }
 
@@ -90,8 +90,8 @@ public struct FlowScreenLayoutInput: Sendable {
         self.badge = badge
         self.title = title
         self.subtitle = subtitle
-        self.viewportSize = viewportSize
-        self.explicitOrigin = explicitOrigin
+        self.viewportSize = flowSanitizeSize(viewportSize, fallback: FlowCanvasNode.defaultViewportSize)
+        self.explicitOrigin = explicitOrigin.map { flowSanitizePoint($0) }
         self.explicitGrid = explicitGrid
         self.outgoingEdges = outgoingEdges
     }
@@ -145,12 +145,15 @@ public enum FlowAutoLayout {
         var currentLaneY = metrics.topPadding
         var maxRight: CGFloat = 1600
         var maxBottom: CGFloat = 1200
+        var usedEdgeIDs: Set<String> = []
+        var seenScreenIDs: Set<String> = []
 
         for (idx, laneInput) in lanes.enumerated() {
             let number = laneInput.indexNumber ?? (idx + 1)
             let numberPrefix = String(format: "%02d", number)
             let shortTitle = laneInput.shortTitle ?? "\(numberPrefix) \(laneInput.title)"
-            let headerOrigin = laneInput.explicitHeaderOrigin ?? CGPoint(x: metrics.horizontalPadding, y: currentLaneY)
+            let headerOrigin = laneInput.explicitHeaderOrigin.map { flowSanitizePoint($0) }
+                ?? CGPoint(x: metrics.horizontalPadding, y: currentLaneY)
 
             resolvedLanes.append(
                 FlowCanvasLane(
@@ -163,17 +166,41 @@ public enum FlowAutoLayout {
                 )
             )
 
-            let gridPositions = computeLaneGridPositions(screens: laneInput.screens, maxCols: metrics.maxAutoColumnsPerRow)
-            let autoBadges = computeAutoBadges(laneNumberPrefix: numberPrefix, screens: laneInput.screens, gridPositions: gridPositions)
+            // Deduplicate screen IDs deterministically (first declaration wins) so dictionary indexing never traps.
+            var uniqueScreens: [FlowScreenLayoutInput] = []
+            uniqueScreens.reserveCapacity(laneInput.screens.count)
+            for screen in laneInput.screens where seenScreenIDs.insert(screen.id).inserted {
+                uniqueScreens.append(screen)
+            }
+
+            let gridPositions = computeLaneGridPositions(screens: uniqueScreens, maxCols: metrics.maxAutoColumnsPerRow)
+            let autoBadges = computeAutoBadges(laneNumberPrefix: numberPrefix, screens: uniqueScreens, gridPositions: gridPositions)
+
+            // Expand columns/rows that hold oversized viewports while staying bit-identical for default viewports.
+            var extraColWidth: [Int: CGFloat] = [:]
+            var extraRowHeight: [Int: CGFloat] = [:]
+            for (screenIdx, screen) in uniqueScreens.enumerated() where screen.explicitOrigin == nil {
+                let grid = gridPositions[screen.id] ?? FlowGridPosition(column: screenIdx, row: 0)
+                let cardWidth = screen.viewportSize.width + FlowCanvasNode.defaultCardPadding * 2
+                let cardHeight = FlowCanvasNode.defaultHeaderHeight + screen.viewportSize.height + FlowCanvasNode.defaultCardPadding * 2
+                if cardWidth > defaultCardWidth {
+                    extraColWidth[grid.column] = max(extraColWidth[grid.column] ?? 0, cardWidth - defaultCardWidth)
+                }
+                if cardHeight > defaultCardHeight {
+                    extraRowHeight[grid.row] = max(extraRowHeight[grid.row] ?? 0, cardHeight - defaultCardHeight)
+                }
+            }
+            let axisX = SparseAxisOffsets(basePitch: colPitch, extras: extraColWidth)
+            let axisY = SparseAxisOffsets(basePitch: rowPitch, extras: extraRowHeight)
 
             let nodesStartY = headerOrigin.y + metrics.laneHeaderHeight
-            var laneMaxBottom = nodesStartY + defaultCardHeight
+            var laneMaxBottom = nodesStartY
 
-            for (screenIdx, screen) in laneInput.screens.enumerated() {
+            for (screenIdx, screen) in uniqueScreens.enumerated() {
                 let grid = gridPositions[screen.id] ?? FlowGridPosition(column: screenIdx, row: 0)
                 let origin = screen.explicitOrigin ?? CGPoint(
-                    x: headerOrigin.x + CGFloat(grid.column) * colPitch,
-                    y: nodesStartY + CGFloat(grid.row) * rowPitch
+                    x: headerOrigin.x + axisX.offset(for: grid.column),
+                    y: nodesStartY + axisY.offset(for: grid.row)
                 )
                 let badge = screen.badge ?? autoBadges[screen.id] ?? "\(numberPrefix)-\(screenIdx + 1)"
                 let node = FlowCanvasNode(
@@ -191,7 +218,15 @@ public enum FlowAutoLayout {
                 maxBottom = max(maxBottom, node.cardFrame.maxY)
 
                 for (edgeIdx, draft) in screen.outgoingEdges.enumerated() {
-                    let edgeID = draft.id ?? "e-\(laneInput.id)-\(screen.id)-\(draft.toScreenID)-\(edgeIdx)"
+                    let baseEdgeID = draft.id ?? "e-\(laneInput.id)-\(screen.id)-\(draft.toScreenID)-\(edgeIdx)"
+                    var edgeID = baseEdgeID
+                    if !usedEdgeIDs.insert(edgeID).inserted {
+                        var disambiguator = 1
+                        repeat {
+                            edgeID = "\(baseEdgeID)#\(disambiguator)"
+                            disambiguator += 1
+                        } while !usedEdgeIDs.insert(edgeID).inserted
+                    }
                     resolvedEdges.append(
                         FlowCanvasEdge(
                             id: edgeID,
@@ -207,7 +242,7 @@ public enum FlowAutoLayout {
                 }
             }
 
-            currentLaneY = laneMaxBottom + metrics.interLaneSpacing
+            currentLaneY = max(currentLaneY, laneMaxBottom + metrics.interLaneSpacing)
         }
 
         let canvasSize = CGSize(
@@ -226,89 +261,203 @@ public enum FlowAutoLayout {
         )
     }
 
+    private struct SparseAxisOffsets {
+        let basePitch: CGFloat
+        let posIndices: [Int]
+        let posPrefix: [CGFloat]
+        let negIndices: [Int]
+        let negPrefix: [CGFloat]
+
+        init(basePitch: CGFloat, extras: [Int: CGFloat]) {
+            self.basePitch = basePitch
+            if extras.isEmpty {
+                self.posIndices = []
+                self.posPrefix = []
+                self.negIndices = []
+                self.negPrefix = []
+                return
+            }
+            var pos: [(Int, CGFloat)] = []
+            var neg: [(Int, CGFloat)] = []
+            for (index, extra) in extras where extra > 0 {
+                if index >= 0 {
+                    pos.append((index, extra))
+                } else {
+                    neg.append((index, extra))
+                }
+            }
+            pos.sort { $0.0 < $1.0 }
+            neg.sort { $0.0 > $1.0 }
+            var pIdx: [Int] = []
+            var pSum: [CGFloat] = []
+            var running: CGFloat = 0
+            for (i, e) in pos {
+                running += e
+                pIdx.append(i)
+                pSum.append(running)
+            }
+            self.posIndices = pIdx
+            self.posPrefix = pSum
+
+            var nIdx: [Int] = []
+            var nSum: [CGFloat] = []
+            running = 0
+            for (i, e) in neg {
+                running += e
+                nIdx.append(i)
+                nSum.append(running)
+            }
+            self.negIndices = nIdx
+            self.negPrefix = nSum
+        }
+
+        func offset(for index: Int) -> CGFloat {
+            let base = CGFloat(index) * basePitch
+            if index > 0, !posIndices.isEmpty {
+                // Sum extras strictly below index (0 <= k < index) via binary search.
+                var lo = 0
+                var hi = posIndices.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if posIndices[mid] < index { lo = mid + 1 } else { hi = mid }
+                }
+                return lo > 0 ? base + posPrefix[lo - 1] : base
+            }
+            if index < 0, !negIndices.isEmpty {
+                // Sum extras in [index, -1] (negIndices sorted descending).
+                var lo = 0
+                var hi = negIndices.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if negIndices[mid] >= index { lo = mid + 1 } else { hi = mid }
+                }
+                return lo > 0 ? base - negPrefix[lo - 1] : base
+            }
+            return base
+        }
+    }
+
     private static func computeLaneGridPositions(
         screens: [FlowScreenLayoutInput],
         maxCols: Int
     ) -> [String: FlowGridPosition] {
         guard !screens.isEmpty else { return [:] }
-        let screenIDSet = Set(screens.map(\.id))
-        let screensByID = Dictionary(uniqueKeysWithValues: screens.map { ($0.id, $0) })
+        var screenIDSet: Set<String> = []
+        screenIDSet.reserveCapacity(screens.count)
+        for screen in screens { screenIDSet.insert(screen.id) }
 
         var assigned: [String: FlowGridPosition] = [:]
+        assigned.reserveCapacity(screens.count)
         var occupied: Set<FlowGridPosition> = []
-        var hasExplicitGrid = false
+        occupied.reserveCapacity(screens.count)
+        // Path-compressed DSU over occupied rows per column (amortized O(alpha(N)) per probe).
+        var nextFreeAfter: [FlowGridPosition: Int] = [:]
+        nextFreeAfter.reserveCapacity(screens.count)
+        var explicitIDs: Set<String> = []
+        var maxColUsed = Int.min
+
+        func recordAssigned(_ id: String, at pos: FlowGridPosition) {
+            assigned[id] = pos
+            if pos.column > maxColUsed { maxColUsed = pos.column }
+        }
+
+        func reserveFreePosition(preferredCol: Int, preferredRow: Int) -> FlowGridPosition {
+            var r = preferredRow
+            var visited: [Int] = []
+            while occupied.contains(FlowGridPosition(column: preferredCol, row: r)) {
+                visited.append(r)
+                r = nextFreeAfter[FlowGridPosition(column: preferredCol, row: r)] ?? (r + 1)
+            }
+            let pos = FlowGridPosition(column: preferredCol, row: r)
+            occupied.insert(pos)
+            let nextRow = r + 1
+            for v in visited {
+                nextFreeAfter[FlowGridPosition(column: preferredCol, row: v)] = nextRow
+            }
+            nextFreeAfter[pos] = nextRow
+            return pos
+        }
 
         for screen in screens {
             if let explicit = screen.explicitGrid {
-                assigned[screen.id] = explicit
-                occupied.insert(explicit)
-                hasExplicitGrid = true
+                let pos = reserveFreePosition(preferredCol: explicit.column, preferredRow: explicit.row)
+                recordAssigned(screen.id, at: pos)
+                explicitIDs.insert(screen.id)
             }
         }
 
-        var incomingCount: [String: Int] = Dictionary(uniqueKeysWithValues: screens.map { ($0.id, 0) })
+        var incomingCount: [String: Int] = [:]
+        incomingCount.reserveCapacity(screens.count)
         var outgoingByID: [String: [FlowEdgeDraft]] = [:]
-        var undirectedNeighbors: [String: Set<String>] = Dictionary(uniqueKeysWithValues: screens.map { ($0.id, []) })
+        outgoingByID.reserveCapacity(screens.count)
+        var connectedIDs: Set<String> = []
+        connectedIDs.reserveCapacity(screens.count)
 
         for screen in screens {
-            let validEdges = screen.outgoingEdges.filter { screenIDSet.contains($0.toScreenID) && $0.toScreenID != screen.id }
-            outgoingByID[screen.id] = validEdges
-            for edge in validEdges {
+            var validEdges: [FlowEdgeDraft] = []
+            for edge in screen.outgoingEdges where screenIDSet.contains(edge.toScreenID) && edge.toScreenID != screen.id {
+                validEdges.append(edge)
                 incomingCount[edge.toScreenID, default: 0] += 1
-                undirectedNeighbors[screen.id, default: []].insert(edge.toScreenID)
-                undirectedNeighbors[edge.toScreenID, default: []].insert(screen.id)
+                connectedIDs.insert(screen.id)
+                connectedIDs.insert(edge.toScreenID)
+            }
+            if !validEdges.isEmpty {
+                outgoingByID[screen.id] = validEdges
             }
         }
 
         var nextStandaloneCol = 0
         var nextStandaloneRow = 0
 
-        func reserveFreePosition(preferredCol: Int, preferredRow: Int) -> FlowGridPosition {
-            var r = preferredRow
-            while occupied.contains(FlowGridPosition(column: preferredCol, row: r)) {
-                r += 1
-            }
-            let pos = FlowGridPosition(column: preferredCol, row: r)
-            occupied.insert(pos)
-            return pos
-        }
-
-        func placeDFS(from id: String) {
-            guard let parentPos = assigned[id] else { return }
-            let edges = outgoingByID[id] ?? []
-            for edge in edges {
+        // Iterative preorder DFS avoids stack overflow on deep chains while keeping exact edge order.
+        func placeDFS(from startID: String) {
+            var stack: [(id: String, edgeIndex: Int)] = [(startID, 0)]
+            while !stack.isEmpty {
+                let topIdx = stack.count - 1
+                let currentID = stack[topIdx].id
+                let edgeIndex = stack[topIdx].edgeIndex
+                guard let edges = outgoingByID[currentID], edgeIndex < edges.count else {
+                    stack.removeLast()
+                    continue
+                }
+                stack[topIdx].edgeIndex = edgeIndex + 1
+                let edge = edges[edgeIndex]
                 let childID = edge.toScreenID
-                guard assigned[childID] == nil else { continue }
+                guard assigned[childID] == nil, let parentPos = assigned[currentID] else { continue }
                 let delta = directionalGridDelta(from: edge.fromSide, to: edge.toSide)
                 let pos = reserveFreePosition(
                     preferredCol: parentPos.column + delta.dc,
                     preferredRow: parentPos.row + delta.dr
                 )
-                assigned[childID] = pos
-                placeDFS(from: childID)
+                recordAssigned(childID, at: pos)
+                stack.append((childID, 0))
+            }
+        }
+
+        // 0. Expand unplaced descendants attached to explicit-grid anchors first.
+        if !explicitIDs.isEmpty {
+            for screen in screens where explicitIDs.contains(screen.id) && outgoingByID[screen.id] != nil {
+                placeDFS(from: screen.id)
+            }
+            if maxColUsed != Int.min {
+                nextStandaloneCol = max(0, maxColUsed + 1)
             }
         }
 
         // 1. 先排有连线关系的连通分量（从入度为 0 的根出发）
-        let orderedRoots = screens
-            .filter { (incomingCount[$0.id] ?? 0) == 0 && !(undirectedNeighbors[$0.id]?.isEmpty ?? true) }
-            .map(\.id)
-
-        for rootID in orderedRoots where assigned[rootID] == nil {
+        for screen in screens where assigned[screen.id] == nil && (incomingCount[screen.id] ?? 0) == 0 && connectedIDs.contains(screen.id) {
             let startPos = reserveFreePosition(preferredCol: nextStandaloneCol, preferredRow: nextStandaloneRow)
-            assigned[rootID] = startPos
-            placeDFS(from: rootID)
-            let maxColUsed = assigned.values.map(\.column).max() ?? nextStandaloneCol
-            nextStandaloneCol = maxColUsed + 1
+            recordAssigned(screen.id, at: startPos)
+            placeDFS(from: screen.id)
+            nextStandaloneCol = (maxColUsed == Int.min ? nextStandaloneCol : maxColUsed) + 1
         }
 
         // 2. 处理可能带环或反向边未触达的连通节点
-        for screen in screens where assigned[screen.id] == nil && !(undirectedNeighbors[screen.id]?.isEmpty ?? true) {
+        for screen in screens where assigned[screen.id] == nil && connectedIDs.contains(screen.id) {
             let startPos = reserveFreePosition(preferredCol: nextStandaloneCol, preferredRow: nextStandaloneRow)
-            assigned[screen.id] = startPos
+            recordAssigned(screen.id, at: startPos)
             placeDFS(from: screen.id)
-            let maxColUsed = assigned.values.map(\.column).max() ?? nextStandaloneCol
-            nextStandaloneCol = maxColUsed + 1
+            nextStandaloneCol = (maxColUsed == Int.min ? nextStandaloneCol : maxColUsed) + 1
         }
 
         // 3. 处理完全无连线的独立屏幕（按声明顺序从左往右平铺，超宽自动折行）
@@ -318,19 +467,79 @@ public enum FlowAutoLayout {
                 nextStandaloneRow += 1
             }
             let pos = reserveFreePosition(preferredCol: nextStandaloneCol, preferredRow: nextStandaloneRow)
-            assigned[screen.id] = pos
+            recordAssigned(screen.id, at: pos)
             nextStandaloneCol = pos.column + 1
         }
 
-        // 4. 若没有显式网格锁死，且因 `.top` / `.leading` 方向边出现负行列，整体平移归一化到 (0, 0)
-        if !hasExplicitGrid, !assigned.isEmpty {
-            let minCol = assigned.values.map(\.column).min() ?? 0
-            let minRow = assigned.values.map(\.row).min() ?? 0
-            if minCol < 0 || minRow < 0 {
-                let shiftCol = minCol < 0 ? -minCol : 0
-                let shiftRow = minRow < 0 ? -minRow : 0
-                for (id, pos) in assigned where screensByID[id]?.explicitGrid == nil {
-                    assigned[id] = FlowGridPosition(column: pos.column + shiftCol, row: pos.row + shiftRow)
+        // 4. 若因 `.top` / `.leading` 方向边出现负行列，将出现负坐标的自动排布节点平移到非负区域，不破坏显式锚点旁的非负子节点
+        if !assigned.isEmpty {
+            if explicitIDs.isEmpty {
+                var minCol = 0
+                var minRow = 0
+                for pos in assigned.values {
+                    if pos.column < minCol { minCol = pos.column }
+                    if pos.row < minRow { minRow = pos.row }
+                }
+                if minCol < 0 || minRow < 0 {
+                    let shiftCol = -minCol
+                    let shiftRow = -minRow
+                    for (id, pos) in assigned {
+                        assigned[id] = FlowGridPosition(column: pos.column + shiftCol, row: pos.row + shiftRow)
+                    }
+                }
+            } else {
+                // Only shift connected auto-components that actually extend into negative coordinates.
+                var undirectedAuto: [String: [String]] = [:]
+                for (from, edges) in outgoingByID where !explicitIDs.contains(from) {
+                    for edge in edges where !explicitIDs.contains(edge.toScreenID) {
+                        undirectedAuto[from, default: []].append(edge.toScreenID)
+                        undirectedAuto[edge.toScreenID, default: []].append(from)
+                    }
+                }
+                var visited: Set<String> = []
+                var componentsToShift: [([String], Int, Int)] = []
+                for screen in screens where !explicitIDs.contains(screen.id) && !visited.contains(screen.id) {
+                    var queue = [screen.id]
+                    visited.insert(screen.id)
+                    var comp: [String] = []
+                    var minC = 0
+                    var minR = 0
+                    var idx = 0
+                    while idx < queue.count {
+                        let cur = queue[idx]
+                        idx += 1
+                        comp.append(cur)
+                        if let pos = assigned[cur] {
+                            if pos.column < minC { minC = pos.column }
+                            if pos.row < minR { minR = pos.row }
+                        }
+                        for nb in undirectedAuto[cur] ?? [] where visited.insert(nb).inserted {
+                            queue.append(nb)
+                        }
+                    }
+                    if minC < 0 || minR < 0 {
+                        componentsToShift.append((comp, -minC, -minR))
+                    }
+                }
+                if !componentsToShift.isEmpty {
+                    let shiftingSet = Set(componentsToShift.flatMap(\.0))
+                    var occupiedAfterShift: Set<FlowGridPosition> = []
+                    for (id, pos) in assigned where !shiftingSet.contains(id) {
+                        occupiedAfterShift.insert(pos)
+                    }
+                    for (comp, shiftCol, shiftRow) in componentsToShift {
+                        for id in comp {
+                            guard let old = assigned[id] else { continue }
+                            let targetCol = old.column + shiftCol
+                            var targetRow = old.row + shiftRow
+                            while occupiedAfterShift.contains(FlowGridPosition(column: targetCol, row: targetRow)) {
+                                targetRow += 1
+                            }
+                            let shifted = FlowGridPosition(column: targetCol, row: targetRow)
+                            occupiedAfterShift.insert(shifted)
+                            assigned[id] = shifted
+                        }
+                    }
                 }
             }
         }
@@ -356,21 +565,32 @@ public enum FlowAutoLayout {
             gridPositions[screen.id]?.column ?? 0
         }
         var badges: [String: String] = [:]
-        let letters = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        badges.reserveCapacity(screens.count)
 
         for (col, group) in groupedByCol {
+            let colLabel = col >= 0 ? "\(col + 1)" : "N\(-col)"
             if group.count == 1, let only = group.first {
-                badges[only.id] = "\(laneNumberPrefix)-\(col + 1)"
+                badges[only.id] = "\(laneNumberPrefix)-\(colLabel)"
             } else {
                 let sorted = group.sorted {
                     (gridPositions[$0.id]?.row ?? 0) < (gridPositions[$1.id]?.row ?? 0)
                 }
                 for (idx, item) in sorted.enumerated() {
-                    let suffix = idx < letters.count ? String(letters[idx]) : "\(idx + 1)"
-                    badges[item.id] = "\(laneNumberPrefix)-\(col + 1)\(suffix)"
+                    badges[item.id] = "\(laneNumberPrefix)-\(colLabel)\(bijectiveLetterSuffix(idx))"
                 }
             }
         }
         return badges
+    }
+
+    private static func bijectiveLetterSuffix(_ index: Int) -> String {
+        var n = index + 1
+        var chars: [Character] = []
+        while n > 0 {
+            n -= 1
+            chars.append(Character(UnicodeScalar(65 + (n % 26))!))
+            n /= 26
+        }
+        return String(chars.reversed())
     }
 }
